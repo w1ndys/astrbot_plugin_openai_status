@@ -146,7 +146,6 @@ export default function SubscriptionsView() {
         </Space>
       ),
     },
-    { title: "备注", dataIndex: "note", render: (value: string) => value || "-" },
     {
       title: "启用",
       dataIndex: "enabled",
@@ -199,7 +198,7 @@ export default function SubscriptionsView() {
           dataSource={items}
           loading={loading}
           pagination={false}
-          scroll={{ x: 1100 }}
+          scroll={{ x: 860 }}
         />
       </Card>
       <Modal
