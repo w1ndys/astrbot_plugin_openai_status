@@ -1,6 +1,6 @@
 # astrbot_plugin_openai_status
 
-AstrBot 插件：只读 OpenAI 官方状态页，监控「一切运行正常」与事件状态变化，并把变化推送到订阅群。
+AstrBot 插件：只读 OpenAI 官方状态页，监控「一切运行正常」与事件状态变化，并把变化推送到订阅会话。
 
 - 状态页：<https://status.openai.com/>
 - 数据源：`GET https://status.openai.com/proxy/status.openai.com`
@@ -12,14 +12,14 @@ AstrBot 插件：只读 OpenAI 官方状态页，监控「一切运行正常」�
 - 每轮只请求摘要接口，合并 `ongoing_incidents` 与 `scheduled_maintenances`；进行中事件为空、`affected_components` 也为空才算「一切运行正常」。
 - 维护按状态判断：`maintenance_in_progress` 计入异常；`maintenance_scheduled` 只作为计划维护，新出现时仍会通知；`maintenance_complete` 算已结束。
 - 把每条事件的 `status` 与上一轮比较：新出现、状态变化合并成一条通知；事件消失不通知。
-- 通知里带受影响组件名与最新一条更新的正文；逐群发送，相邻两条间隔 1 秒；失败只记录，不重试。
+- 通知里带受影响组件名与最新一条更新的正文；逐会话发送，相邻两条间隔 1 秒；失败只记录，不重试。
 - 每条变化写一行变更记录；按保留天数清理变更记录与推送记录。
-- 提供 `oaistatus` 命令：查状态、开/关本群通知、帮助。
+- 提供 `oaistatus` 命令：查状态、开/关本会话通知、帮助。
 - 提供一个插件页面，三个 Tab：概览与配置 / 订阅管理 / 变更记录。
 
 ## 安装
 
-在 AstrBot WebUI 的插件管理里从 GitHub 安装：
+使用 AstrBot 4.30.3 或更新版本。在 AstrBot WebUI 的插件管理里从 GitHub 安装：
 
 ```text
 https://github.com/w1ndys/astrbot_plugin_openai_status
@@ -50,18 +50,18 @@ https://github.com/w1ndys/astrbot_plugin_openai_status
 | 命令 | 作用 |
 |---|---|
 | `oaistatus` | 查看当前状态；监控关闭时提示“监控已关闭。” |
-| `oaistatus 开` | 开启本群通知，备注为空时自动拉群名写入，并立刻推一条“已开启 + 当前状态”的确认消息；全局关闭时仍写订阅，回复“已开启，全局通知关闭，暂不推送。” |
-| `oaistatus 关` | 关闭本群通知；没订阅过时提示“本群还没有订阅。” |
+| `oaistatus 开` | 开启本会话通知，保留已有备注，并立刻推一条“已开启 + 当前状态”的确认消息；全局关闭时仍写订阅，回复“已开启，全局通知关闭，暂不推送。” |
+| `oaistatus 关` | 关闭本会话通知；没订阅过时提示“本会话还没有订阅。” |
 | `oaistatus 帮助` | 显示用法 |
 
-群聊可用；私聊不支持，发送命令会被直接忽略。任意群成员都能执行。
+命令作用于当前完整会话。支持群聊、私聊和其他会话，群聊中仍允许任意成员执行。
 
 ## 页面
 
 插件详情页打开后是三个 Tab：
 
 - **概览与配置**：当前状态、进行中事件、计划维护、采集时间；五项配置表单。状态只在打开、手动刷新、保存配置后请求，不自动轮询。
-- **订阅管理**：只支持 OneBot V11 群聊（aiocqhttp / napcat 等平台实例）；填群号、备注与开关，点“拉取群名”按群号取群名填入备注。启用开关点一下立即保存；新增/编辑/删除。
+- **订阅管理**支持新增、编辑和删除完整会话 ID，例如 `snowluma:GroupMessage:123456` 或 `work:FriendMessage:ou_123`。手动别名优先，其次为自动名称，无名称时直接显示完整 ID。开关立即保存，主动推送能力取决于适配器。
 - **变更记录**：按采集时间倒序分页，每页 20 条；列含事件类型、状态、影响组件与最新进展。
 
 页面跟随 AstrBot WebUI 的明暗主题切换，组件使用 antd 对应的亮色/暗色算法。
@@ -74,11 +74,15 @@ SQLite 文件位于 AstrBot 数据目录：
 data/plugin_data/astrbot_plugin_openai_status/openai_status.db
 ```
 
-三张表：`subscriptions`、`change_log`、`push_records`。`change_log.change_id` 是 TEXT，存状态页的 ULID，不要按整数处理。时间列统一存 UTC ISO8601 带 `Z`，页面与推送按配置时区展示。
+三张业务表包括 `subscriptions`、`change_log`、`push_records`。`change_log.change_id` 是 TEXT，存状态页的 ULID，不要按整数处理。时间列统一存 UTC ISO8601 带 `Z`，页面与推送按配置时区展示。
 
-## 验证
+## 从旧版升级
 
-2026-10-21 在 AstrBot 4.29.1 通过 GitHub 安装并启用，60 秒轮询正常；实际群聊里收到事件状态变化通知与开启摘要，`oaistatus` 命令可用。页面三个 Tab 已在 WebUI 内验收。仓库内的 `views/status/` 与服务端安装目录的 `index.html`、`index.js`、`style.css` 校验和一致。
+停用插件并备份数据库（含 SQLite WAL）。首次启动时，旧版裸群号和包含数字群号的 GroupMessage 地址统一迁移到 `snowluma:GroupMessage:群号`。旧 OneBot 的 `成员号_群号` 取后半段。私聊、其他类型和非数字群目标保留原值。
+
+订阅和历史推送记录在同一事务中更新，不触发补推。冲突时保留已有 snowluma 记录，否则取最近更新的记录，时间相同取较大行号。其余原行分别存入 `subscriptions_legacy_conflicts` 和 `push_records_legacy_conflicts`。推送归档也受保留天数限制。
+
+升级完成后 `PRAGMA user_version` 为 1。请核对订阅目标、开关及备注。后续新建的不同实例同号群互相独立，重启不改写前缀。回退时停用插件，同时恢复旧版插件和备份数据库。
 
 ## 开发
 

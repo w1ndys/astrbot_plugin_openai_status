@@ -53,6 +53,22 @@ class Subscription:
     updated_at: str
 
 
+@dataclass(frozen=True)
+class SessionTarget:
+    """AstrBot 会话 ID 拆出的平台、消息类型与会话标识。"""
+
+    # 平台实例标识；允许自身包含冒号
+    platform_id: str
+    # 消息类型，例如 GroupMessage、FriendMessage
+    message_type: str
+    # 该平台内的会话标识
+    session_id: str
+
+    def __str__(self) -> str:
+        """还原成可保存、可展示的完整 AstrBot 会话 ID。"""
+        return f"{self.platform_id}:{self.message_type}:{self.session_id}"
+
+
 @dataclass
 class Notification:
     """一条待推送通知，消息正文已渲染好。"""

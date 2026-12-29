@@ -39,37 +39,21 @@ class FakeEvent:
 
 
 class FakeContext:
-    """替代 Context，记录注册的路由，并可挂一个假 aiocqhttp 平台。"""
+    """替代 Context，只记录注册的路由。"""
 
     def __init__(self) -> None:
         self.routes: list[tuple[str, object, list[str], str]] = []
-        self.platform = None
+        self.aliases: list[types.SimpleNamespace] = []
 
     def register_web_api(self, route, handler, methods, desc) -> None:
         self.routes.append((route, handler, methods, desc))
 
-    def get_platform(self, name: str):
-        return self.platform if name == "aiocqhttp" else None
+    def get_db(self):
+        return self
 
-
-class FakeBot:
-    """替代 aiocqhttp 的 bot，只实现 get_group_info。"""
-
-    async def call_action(self, action: str, **kwargs):
-        if action == "get_group_info":
-            return {"group_id": kwargs.get("group_id"), "group_name": "测试群"}
-        raise RuntimeError(f"未实现 {action}")
-
-
-class FakePlatform:
-    """替代 aiocqhttp 适配器，提供 meta 与 bot。"""
-
-    def __init__(self, platform_id: str = "aiocqhttp") -> None:
-        self.platform_id = platform_id
-        self.bot = FakeBot()
-
-    def meta(self):
-        return types.SimpleNamespace(id=self.platform_id, name="aiocqhttp")
+    async def get_umo_aliases(self, sessions: list[str]):
+        """按 UMO 列表返回测试预置的别名记录。"""
+        return [alias for alias in self.aliases if alias.umo in sessions]
 
 
 class FakeStar:
@@ -240,9 +224,9 @@ class PluginTestCase(unittest.IsolatedAsyncioTestCase):
 class RouteTest(PluginTestCase):
     """构造时可以注册全部路由。"""
 
-    def test_registers_nine_routes(self):
-        """9 条 Web API 全部登记，路径都带插件名前缀。"""
-        self.assertEqual(len(self.context.routes), 9)
+    def test_registers_eight_routes(self):
+        """8 条 Web API 全部登记，路径都带插件名前缀。"""
+        self.assertEqual(len(self.context.routes), 8)
         for route, _, _, _ in self.context.routes:
             self.assertTrue(route.startswith("/astrbot_plugin_openai_status/"))
 
@@ -306,23 +290,86 @@ class SettingsTest(PluginTestCase):
 class SubscriptionApiTest(PluginTestCase):
     """页面新增、编辑、删除订阅。"""
 
-    def setUp(self) -> None:
-        super().setUp()
-        # 新订阅要按平台实例 id 拼 UMO，测试里挂一个假平台
-        self.context.platform = FakePlatform()
-
-    async def test_create_rejects_bad_group_id(self):
-        """群号不是纯数字时返回 400。"""
-        self.web.request.payload = {"group_id": "abc"}
+    async def test_create_rejects_bad_session(self):
+        """不是完整 AstrBot 会话 ID 时返回 400。"""
+        self.web.request.payload = {"session": "abc"}
         result = await self.plugin.page_create_subscription()
         self.assertEqual(result["status_code"], 400)
 
     async def test_create_rejects_duplicate(self):
-        """同一群号重复新增返回 400。"""
+        """同一会话重复新增返回 400。"""
         subscription_store.create(self.plugin.conn, "aiocqhttp:GroupMessage:1", "", True)
-        self.web.request.payload = {"group_id": "1"}
+        self.web.request.payload = {"session": "aiocqhttp:GroupMessage:1"}
         result = await self.plugin.page_create_subscription()
         self.assertEqual(result["status_code"], 400)
+
+    async def test_create_accepts_any_platform_and_private_session(self):
+        """页面可保存非 OneBot 私聊会话，平台 ID 中的冒号原样保留。"""
+        session = "feishu:tenant:FriendMessage:ou_123"
+        self.web.request.payload = {"session": session, "note": "私聊", "enabled": False}
+        result = await self.plugin.page_create_subscription()
+        self.assertEqual(result["status_code"], 200)
+        stored = subscription_store.get_by_session(self.plugin.conn, session)
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored.note, "私聊")
+
+    async def test_list_returns_full_session_id(self):
+        """列表同时返回名称与完整会话 ID，名称优先使用手动别名。"""
+        session = "lark:FriendMessage:ou_123"
+        subscription_store.create(self.plugin.conn, session, "私聊", True)
+        self.context.aliases = [
+            types.SimpleNamespace(
+                umo=session,
+                user_alias="管理员别名",
+                auto_name="平台自动名称",
+            )
+        ]
+        result = await self.plugin.page_list_subscriptions()
+        item = result["data"]["subscriptions"][0]
+        self.assertEqual(item["session"], session)
+        self.assertEqual(item["display_name"], "管理员别名")
+
+    async def test_list_falls_back_to_auto_name_then_session_id(self):
+        """没有手动别名时用自动名称，两者都没有才回退会话 ID。"""
+        named = "napcat:GroupMessage:1"
+        unnamed = "lark:FriendMessage:2"
+        subscription_store.create(self.plugin.conn, named, "", True)
+        subscription_store.create(self.plugin.conn, unnamed, "", True)
+        self.context.aliases = [
+            types.SimpleNamespace(umo=named, user_alias="", auto_name="测试群")
+        ]
+        result = await self.plugin.page_list_subscriptions()
+        items = {item["session"]: item for item in result["data"]["subscriptions"]}
+        self.assertEqual(items[named]["display_name"], "测试群")
+        self.assertEqual(items[unnamed]["display_name"], unnamed)
+
+    async def test_list_falls_back_when_alias_lookup_fails(self):
+        """别名读取失败时仍返回订阅，并用完整会话 ID 作为展示名。"""
+        session = "lark:FriendMessage:ou_fail"
+        subscription_store.create(self.plugin.conn, session, "", True)
+        self.context.get_umo_aliases = AsyncMock(side_effect=RuntimeError("db down"))
+        result = await self.plugin.page_list_subscriptions()
+        item = result["data"]["subscriptions"][0]
+        self.assertEqual(item["display_name"], session)
+
+    async def test_edit_preserves_other_platform_and_rejects_conflict(self):
+        """同号群分开保存，改址冲突返回 400，删除与开关只影响目标行。"""
+        left = "snowluma:GroupMessage:123"
+        right = "second:GroupMessage:123"
+        for session in (left, right):
+            self.web.request.payload = {"session": session}
+            result = await self.plugin.page_create_subscription()
+            self.assertEqual(result["status_code"], 200)
+        self.web.request.payload = {"session": left}
+        result = await self.plugin.page_update_subscription("2")
+        self.assertEqual(result["status_code"], 400)
+        self.web.request.payload = {"enabled": False}
+        result = await self.plugin.page_update_subscription("2")
+        self.assertEqual(result["status_code"], 200)
+        self.assertFalse(subscription_store.get_by_session(self.plugin.conn, right).enabled)
+        self.assertTrue(subscription_store.get_by_session(self.plugin.conn, left).enabled)
+        await self.plugin.page_delete_subscription("2")
+        self.assertIsNone(subscription_store.get_by_session(self.plugin.conn, right))
 
     async def test_update_missing_returns_404(self):
         """编辑不存在的订阅返回 404。"""
@@ -336,66 +383,17 @@ class SubscriptionApiTest(PluginTestCase):
         self.assertEqual(result["status_code"], 404)
 
 
-class GroupNameTest(PluginTestCase):
-    """按群号取群名。"""
-
-    async def test_get_group_name(self):
-        """群号合法时返回 aiocqhttp 的群名。"""
-        self.context.platform = FakePlatform()
-        self.web.request.query.params = {"group_id": "123"}
-        result = await self.plugin.page_get_group_name()
-        self.assertEqual(result["data"], {"group_name": "测试群"})
-
-    async def test_bad_group_id_returns_400(self):
-        """群号不是纯数字时返回 400。"""
-        self.web.request.query.params = {"group_id": "abc"}
-        result = await self.plugin.page_get_group_name()
-        self.assertEqual(result["status_code"], 400)
-
-    async def test_no_platform_returns_400(self):
-        """没有 aiocqhttp 平台时返回 400。"""
-        self.web.request.query.params = {"group_id": "123"}
-        result = await self.plugin.page_get_group_name()
-        self.assertEqual(result["status_code"], 400)
-
-
-class PlatformIdTest(PluginTestCase):
-    """平台 id 不是 aiocqhttp 时，会话前缀要自适应。"""
-
-    def test_normalize_napcat_session(self):
-        """aiocqhttp 前缀改写成实际平台 id。"""
-        self.context.platform = FakePlatform("napcat")
-        session = self.plugin._normalize_session("aiocqhttp:GroupMessage:1")
-        self.assertEqual(session, "napcat:GroupMessage:1")
-
-    def test_migrates_existing_subscription(self):
-        """启动迁移把旧订阅前缀改成当前平台 id。"""
-        self.context.platform = FakePlatform("napcat")
-        subscription_store.create(self.plugin.conn, "aiocqhttp:GroupMessage:2", "旧备注", True)
-        self.plugin._migrate_sessions()
-        stored = subscription_store.get_by_session(self.plugin.conn, "napcat:GroupMessage:2")
-        self.assertIsNotNone(stored)
-
-    async def test_create_uses_platform_id(self):
-        """页面新增订阅时用平台 id 拼 UMO。"""
-        self.context.platform = FakePlatform("napcat")
-        self.web.request.payload = {"group_id": "3"}
-        result = await self.plugin.page_create_subscription()
-        self.assertEqual(result["status_code"], 200)
-        stored = subscription_store.get_by_session(self.plugin.conn, "napcat:GroupMessage:3")
-        self.assertIsNotNone(stored)
-
-
 class CommandTest(PluginTestCase):
     """oaistatus 命令分支。"""
 
-    def setUp(self) -> None:
-        super().setUp()
-        self.context.platform = FakePlatform()
-
-    async def collect(self, sub: str, message: str = "oaistatus 帮助") -> list[str]:
+    async def collect(
+        self,
+        sub: str,
+        message: str = "oaistatus 帮助",
+        session: str = "aiocqhttp:GroupMessage:1",
+    ) -> list[str]:
         """跑一次命令，收集所有回复文本。"""
-        event = FakeEvent(message, "aiocqhttp:GroupMessage:1")
+        event = FakeEvent(message, session)
         return [item async for item in self.plugin.oaistatus(event, sub)]
 
     async def test_command_stops_llm(self):
@@ -425,8 +423,7 @@ class CommandTest(PluginTestCase):
             self.plugin.conn, "aiocqhttp:GroupMessage:1"
         )
         self.assertIsNotNone(stored)
-        # 命令开启时备注为空，应自动拉群名写库
-        self.assertEqual(stored.note, "测试群")
+        self.assertEqual(stored.note, "")
 
     async def test_on_success_has_no_extra_reply(self):
         """开启成功时确认消息就是回复，命令不再多发一条。"""
@@ -442,20 +439,23 @@ class CommandTest(PluginTestCase):
         messages = await self.collect("开", "oaistatus 开")
         self.assertEqual(messages, ["已开启，但暂时取不到状态。"])
 
-    async def test_private_chat_is_ignored(self):
-        """私聊发送命令不回复，也不写订阅。"""
-        event = FakeEvent("oaistatus 开", "aiocqhttp:FriendMessage:1")
-        messages = [item async for item in self.plugin.oaistatus(event, "开")]
-        self.assertEqual(messages, [])
+    async def test_private_chat_can_subscribe(self):
+        """非 OneBot 私聊也能用完整会话 ID 订阅与关闭。"""
+        session = "work:tenant:FriendMessage:ou_1"
+        self.set_enabled(False)
+        messages = await self.collect("开", "oaistatus 开", session)
+        self.assertEqual(messages, ["已开启，全局通知关闭，暂不推送。"])
         stored = subscription_store.get_by_session(
-            self.plugin.conn, "aiocqhttp:FriendMessage:1"
+            self.plugin.conn, session
         )
-        self.assertIsNone(stored)
+        self.assertIsNotNone(stored)
+        messages = await self.collect("关", "oaistatus 关", session)
+        self.assertEqual(messages, ["已关闭本会话通知。"])
 
     async def test_off_without_subscription(self):
-        """从没订阅过时关闭回“本群还没有订阅”。"""
+        """从没订阅过时关闭回“本会话还没有订阅”。"""
         messages = await self.collect("关", "oaistatus 关")
-        self.assertEqual(messages, ["本群还没有订阅。"])
+        self.assertEqual(messages, ["本会话还没有订阅。"])
 
 
 class ChangesApiTest(PluginTestCase):

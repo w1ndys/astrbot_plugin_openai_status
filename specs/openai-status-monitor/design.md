@@ -5,7 +5,7 @@ Updated: 2026-10-21
 
 ## Description
 
-本设计实现 `specs/openai-status-monitor/requirements.md` 中的 11 条需求：每轮只请求状态页的摘要接口，把 `ongoing_incidents` 与 `scheduled_maintenances` 合并成事件列表，逐条比较 `status`，把新出现与状态变化合并成一条通知推给订阅群，并为每条变化写一行变更记录；整体状态（进行中事件或非正常组件非空即异常）仍用于命令与页面。提供 `oaistatus` 命令、订阅管理页面与变更记录页面。状态页的组件图、更新时间线、90 天可用性、Atom/RSS 都不在范围内。
+本设计实现 `specs/openai-status-monitor/requirements.md` 中的 11 条需求：每轮只请求状态页的摘要接口，把 `ongoing_incidents` 与 `scheduled_maintenances` 合并成事件列表，逐条比较 `status`，把新出现与状态变化合并成一条通知推给订阅会话，并为每条变化写一行变更记录；整体状态（进行中事件或非正常组件非空即异常）仍用于命令与页面。提供 `oaistatus` 命令、订阅管理页面与变更记录页面。状态页的组件图、更新时间线、90 天可用性、Atom/RSS 都不在范围内。
 
 不在范围内：向 OpenAI 提交任何数据、调用状态页的订阅接口、解析 HTML、对 `api.openai.com` 做真实拨测、请求 `/incidents` 历史列表。
 
@@ -86,7 +86,7 @@ graph TD
 1. `GET /proxy/status.openai.com`，成功则解析出 `Snapshot`（含进行中事件与计划维护）。
 2. 逐条比较事件：新出现或 `status` 取值变化记一条变化；上一轮有、本轮消失不算；首次采集只建基线。
 3. 有变化时先为每条变化写一行变更记录，再把本轮所有变化合并成一条通知；变更记录写入失败则本轮不推送、不替换快照。
-4. 推送 → 逐群写推送结果。
+4. 推送 → 逐会话写推送结果。
 5. 按保留天数清理变更记录与推送记录。
 
 关键约定：
@@ -130,7 +130,7 @@ graph TD
 
 - `get_db_path() -> Path`：`StarTools.get_data_dir(PLUGIN_NAME) / "openai_status.db"`。
 - `connect(db_path) -> sqlite3.Connection`：行工厂 + WAL。
-- `init_db(conn) -> None`：建三张表（`CREATE TABLE IF NOT EXISTS`）。
+- `init_db(conn) -> None`：建三张业务表并执行一次性会话迁移。
 - `utc_now() -> str`：UTC ISO8601 带 `Z`。
 
 `data/subscription_store.py`：`list_subscriptions`、`get_by_session`、`get_by_id`、`enable_session`、`disable_session`、`create`、`update`、`delete`；与 DeepSeek 插件一致。
@@ -176,15 +176,15 @@ graph TD
 - `start` / `stop` / `run`：起停与节拍控制，单轮异常只记日志。
 - `_tick`：采集 → 差分 → 写变更记录 → 推送 → 换快照 → 清理。
 - `_collect`：请求失败与结构异常分别记日志并返回 `None`。
-- `_dispatch`：逐群发送，相邻间隔 1 秒；单条失败继续。
+- `_dispatch`：逐会话发送，相邻间隔 1 秒；单条失败继续。
 - `push_summary(session) -> bool`：开启订阅时主动查一次，推“OpenAI 状态监控已开启…”前缀 + 当前状态。
 - `snapshot()`：供命令与页面读取。
 
 ### 入口层 `main.py`
 
-- `Plugin(Star)`：建库、转换配置、创建 `Monitor`、注册 9 条 Web API；`initialize()` 启动轮询，`terminate()` 停止并关连接。
-- 平台发现：`_onebot_platform` 用 `bot.call_action` 识别 OneBot 实例，不按平台名写死；`_normalize_session` 把 UMO 前缀改成 `meta().id`，启动时迁移旧订阅。
-- `async def oaistatus(self, event, sub="")`：只处理群聊，私聊直接忽略并 `stop_event()`；子命令「开 / 关 / 帮助」；帮助与未知子命令用实际触发的首个 token；所有分支结束调用 `stop_event()`。
+- `Plugin(Star)`：建库、转换配置、创建 `Monitor`、注册 8 条 Web API；`initialize()` 启动轮询，`terminate()` 停止并关连接。
+- 会话路由由 `business/session.py` 按消息类型标记解析，发送时构造 `MessageSession`。升级只在 `user_version=0` 时转换旧数字群地址，订阅和推送记录共用事务，冲突原行归档。
+- `async def oaistatus(self, event, sub="")`：按 `event.unified_msg_origin` 处理当前会话；子命令「开 / 关 / 帮助」；帮助与未知子命令用实际触发的首个 token；所有分支结束调用 `stop_event()`。
 - Web API 路由：
 
 | 方法 | 路由 | 处理函数 | 说明 |
@@ -197,7 +197,6 @@ graph TD
 | POST | `/{PLUGIN}/subscriptions/<sub_id>/update` | `page_update_subscription` | 编辑订阅 |
 | POST | `/{PLUGIN}/subscriptions/<sub_id>/delete` | `page_delete_subscription` | 删除订阅 |
 | GET | `/{PLUGIN}/history` | `page_list_changes` | 变更记录分页 |
-| GET | `/{PLUGIN}/group-name` | `page_get_group_name` | 按群号取群名 |
 
 > 页面 bridge 只提供 `apiGet` / `apiPost`，写操作统一用 POST。
 
@@ -213,7 +212,7 @@ graph TD
 | `dashboard/src/App.tsx` | `ConfigProvider` + antd `Tabs` 承载三个视图 |
 | `dashboard/src/status-view.tsx` | 概览与配置：状态卡 + 五字段表单，打开/刷新/保存后请求 |
 | `dashboard/src/status-card.tsx` | 正常 / 异常 / 无数据 / 关闭四态，列出进行中事件与计划维护 |
-| `dashboard/src/subscriptions-view.tsx` | 列表、即时开关、新增/编辑/删除、按群号拉群名 |
+| `dashboard/src/subscriptions-view.tsx` | 列表、即时开关、新增/编辑/删除、读取会话别名 |
 | `dashboard/src/changes-view.tsx` | 服务端分页，列含组件与最新进展 |
 | `dashboard/src/bridge.ts` | 封装 bridge；开发模式用同形假数据 |
 
@@ -244,7 +243,7 @@ graph TD
 |---|---|---|
 | `id` | INTEGER PRIMARY KEY AUTOINCREMENT | 主键 |
 | `session` | TEXT NOT NULL UNIQUE | `unified_msg_origin` |
-| `note` | TEXT NOT NULL DEFAULT '' | 备注名（群名） |
+| `note` | TEXT NOT NULL DEFAULT '' | 手写备注 |
 | `enabled` | INTEGER NOT NULL DEFAULT 1 | 启用开关 |
 | `created_at` / `updated_at` | TEXT NOT NULL | UTC ISO8601 带 `Z` |
 
@@ -266,7 +265,7 @@ graph TD
 | 列 | 类型 | 说明 |
 |---|---|---|
 | `id` | INTEGER PRIMARY KEY AUTOINCREMENT | 主键 |
-| `session` | TEXT NOT NULL | 群会话标识 |
+| `session` | TEXT NOT NULL | 完整会话标识 |
 | `dedup_key` | TEXT NOT NULL | 一轮通知的去重键 |
 | `notify_type` | TEXT NOT NULL | `changes` / `summary` |
 | `message` | TEXT NOT NULL | 已渲染的消息正文 |
@@ -294,10 +293,10 @@ graph TD
 | 组件表缺失或条目坏 | 跳过坏条目；组件名映射不到时显示组件 ID |
 | 采集成功 | 有变化时先写变更记录，再推送与替换快照 |
 | 变更记录写入失败 | 记 `error` 日志，本轮不推送、不替换快照 |
-| 单群推送失败 | 记 `failed`、原因与原始报错，继续处理其余群，不重试 |
+| 单会话推送失败 | 记 `failed`、原因与原始报错，继续处理其余会话，不重试 |
 | 会话标识失效（`send_message` 返回 `False`） | 记 `failed`，保留推送记录供排查，不自动停用订阅 |
 | 命令子命令不识别、快照为空 | 回复帮助文案或「暂无状态数据」，不抛异常 |
-| 群名拉取失败 | 订阅仍开启，备注保持为空 |
+| 宿主别名读取失败 | 展示完整会话 ID，备注保持原样 |
 | 页面接口收到非对象请求体、非法 `sub_id` 或非法时区 | 返回 400 与中文错误信息 |
 | 配置的展示时区不是合法 IANA 名称 | 运行时回退 `DEFAULT_TIMEZONE` 并记 warning；页面保存返回 400 |
 
@@ -314,8 +313,8 @@ graph TD
 | `tests/test_stores.py` | 临时目录 SQLite：订阅增删改、变更记录（含组件 JSON）、分页、推送结果、清理 |
 | `tests/test_text.py` | 时区回退、时间渲染、变化汇总（组件/进展/截断）、摘要与计划维护、帮助用实际指令名 |
 | `tests/test_collector.py` | 摘要地址、超时、非 200、非法 JSON、缺 summary、连接失败 |
-| `tests/test_monitor.py` | 基线不推送、同轮合并、消失不推、记录写失败不推送、逐群间隔与失败继续、摘要推送 |
-| `tests/test_main.py` | 9 条路由、配置校验、命令四个分支、私聊忽略、平台 ID 迁移、状态接口字段 |
+| `tests/test_monitor.py` | 基线不推送、同轮合并、消失不推、记录写失败不推送、逐会话间隔与失败继续、摘要推送 |
+| `tests/test_main.py` | 8 条路由、配置校验、命令四个分支、私聊订阅、会话隔离、状态接口字段 |
 
 fixture：
 
@@ -338,7 +337,7 @@ fixture：
 7. **指令名 `oaistatus`**：改名走 AstrBot「指令管理」，插件只在注册时用默认名。
 8. **一个视图三个 Tab**：概览与配置 / 订阅管理 / 变更记录。
 9. **展示时区用 IANA 名称**：非法值运行时回退 `Asia/Shanghai`，页面保存返回 400。
-10. **只支持 OneBot 群聊**：平台用 `bot.call_action` 识别；UMO 前缀重写成 `meta().id`；旧订阅启动时迁移。
+10. **完整会话隔离**。仅旧库首次升级将数字群号迁至 `snowluma:GroupMessage:群号`，此后不按平台列表重写地址。
 11. **URL 前缀集中成常量**：`API_BASE` 与 `STATUS_PAGE_BASE` 各一处；代理地址变化时只改实体层。
 
 ## References

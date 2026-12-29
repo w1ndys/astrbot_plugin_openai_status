@@ -50,22 +50,22 @@
   - [x] 5.3 `business/monitor.py::Monitor.run`
   - [x] 5.4 `business/monitor.py::Monitor._tick`
   - [x] 5.5 `business/monitor.py::Monitor._collect`
-  - [x] 5.6 `business/monitor.py::Monitor._dispatch`：逐群、1 秒间隔、失败继续
+  - [x] 5.6 `business/monitor.py::Monitor._dispatch`：逐会话、1 秒间隔、失败继续
   - [x] 5.7 `business/monitor.py::Monitor.push_summary`
   - [x] 5.8 编排测试
 
 - [x] 6. 入口层
   - [x] 6.1 `main.py::Plugin.__init__`：建库、迁移会话、转换配置、注册路由
-  - [x] 6.2 `main.py::Plugin._onebot_platform` / `_normalize_session` / `_migrate_sessions`
+  - [x] 6.2 `business/session.py` 解析会话，`data/session_migration.py` 一次性迁移旧群和去重记录
   - [x] 6.3 `main.py::Plugin.initialize` / `terminate`
-  - [x] 6.4 `main.py::Plugin.oaistatus`：状态 / 开 / 关 / 帮助；私聊忽略；全程 `stop_event`
-  - [x] 6.5 9 条 Web API：配置、状态、订阅增改删、变更记录、群名
+  - [x] 6.4 `main.py::Plugin.oaistatus`：状态 / 开 / 关 / 帮助；支持私聊与群聊；全程 `stop_event`
+  - [x] 6.5 8 条 Web API：配置、状态、订阅增改删、变更记录
   - [x] 6.6 入口层测试
 
 - [x] 7. 前端（一个视图，三个 Tab）
   - [x] 7.1 `dashboard/` 工程骨架与构建配置：单份 IIFE 输出到 `views/status/`
   - [x] 7.2 概览与配置：状态卡 + 五字段表单
-  - [x] 7.3 订阅管理：列表、即时开关、新增/编辑/删除、拉群名
+  - [x] 7.3 订阅管理：列表、即时开关、新增/编辑/删除、显示会话别名
   - [x] 7.4 变更记录：分页，列含组件与最新进展
   - [x] 7.5 构建产物：`views/status/index.html` + `assets/index.js` + `assets/style.css`
 

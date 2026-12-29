@@ -22,3 +22,8 @@ body {
   text-align: center;
   color: #999;
 }
+
+.session-id {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}

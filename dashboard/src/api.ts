@@ -34,7 +34,8 @@ export type SettingsResponse = {
 
 export type Subscription = {
   id: number;
-  group_id: string;
+  session: string;
+  display_name: string;
   note: string;
   enabled: boolean;
   created_at: string;
@@ -61,10 +62,6 @@ export type ChangesResponse = {
   total: number;
   page: number;
   size: number;
-};
-
-export type GroupNameResponse = {
-  group_name: string;
 };
 
 export const STATUS_LABELS: Record<string, string> = {
