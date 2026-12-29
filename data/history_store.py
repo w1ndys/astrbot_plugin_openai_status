@@ -92,5 +92,7 @@ def purge_expired(conn: sqlite3.Connection, retention_days: int) -> int:
     changes = conn.execute("DELETE FROM change_log WHERE fetched_at < ?", (cutoff,))
     # 推送记录按推送完成时间判断；早于截止点才删，恰好等于截止点的记录保留
     pushes = conn.execute("DELETE FROM push_records WHERE created_at < ?", (cutoff,))
+    # 迁移冲突时归档的推送正文也遵守同一保留期。
+    archived = conn.execute("DELETE FROM push_records_legacy_conflicts WHERE created_at < ?", (cutoff,))
     conn.commit()
-    return changes.rowcount + pushes.rowcount
+    return changes.rowcount + pushes.rowcount + archived.rowcount

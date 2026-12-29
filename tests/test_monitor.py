@@ -120,11 +120,15 @@ class MonitorTestCase(unittest.IsolatedAsyncioTestCase):
         self.context = FakeContext()
         self.chain_patch = patch.object(monitor_module, "MessageChain", FakeMessageChain)
         self.chain_patch.start()
+        # 会话对象的构造另有独立测试，这里核对发送与入库的会话一致。
+        self.target_patch = patch.object(monitor_module, "to_message_session", side_effect=str)
+        self.target_patch.start()
         self.sleep_patch = patch.object(monitor_module.asyncio, "sleep", new=AsyncMock())
         self.sleep = self.sleep_patch.start()
 
     def tearDown(self) -> None:
         self.sleep_patch.stop()
+        self.target_patch.stop()
         self.chain_patch.stop()
         self.conn.close()
         self.temp_dir.cleanup()
@@ -152,7 +156,7 @@ class TickTest(MonitorTestCase):
 
     async def test_change_writes_records_and_notifies(self):
         """状态变化与新事件各写一行，合成一条消息推给启用订阅。"""
-        create(self.conn, "s1", "", True)
+        create(self.conn, "a:GroupMessage:1", "", True)
         monitor = self.make_monitor()
         monitor.next_snapshot = _snapshot(_event("a", "investigating"))
         await monitor._tick()
@@ -175,7 +179,7 @@ class TickTest(MonitorTestCase):
 
     async def test_record_failure_keeps_partial_rows_and_skips_push(self):
         """第 2 条记录失败时第 1 条保留，本轮不推送、快照不替换。"""
-        create(self.conn, "s1", "", True)
+        create(self.conn, "a:GroupMessage:1", "", True)
         monitor = self.make_monitor()
         baseline = _snapshot(_event("a", "investigating"))
         monitor.next_snapshot = baseline
@@ -200,7 +204,7 @@ class TickTest(MonitorTestCase):
 
     async def test_notify_disabled_still_records(self):
         """通知关闭时变更记录照写，只是不推送。"""
-        create(self.conn, "s1", "", True)
+        create(self.conn, "a:GroupMessage:1", "", True)
         monitor = self.make_monitor(notify_enabled=False)
         monitor.next_snapshot = _snapshot(_event("a", "investigating"))
         await monitor._tick()
@@ -244,32 +248,32 @@ class DispatchTest(MonitorTestCase):
 
     async def test_sends_to_each_enabled_subscription(self):
         """两个启用订阅各发一次，中间等 1 秒。"""
-        create(self.conn, "s1", "", True)
-        create(self.conn, "s2", "", True)
-        create(self.conn, "s3", "", False)
+        create(self.conn, "a:GroupMessage:1", "", True)
+        create(self.conn, "b:group:GroupMessage:1", "", True)
+        create(self.conn, "c:OtherMessage:room:3", "", False)
         monitor = self.make_monitor()
         notification = Notification(NOTIFY_CHANGES, "changes:1", "正文")
         await monitor._dispatch(notification)
-        self.assertEqual([session for session, _ in self.context.sent], ["s1", "s2"])
+        self.assertEqual([session for session, _ in self.context.sent], ["a:GroupMessage:1", "b:group:GroupMessage:1"])
         self.assertEqual(self.count("push_records"), 2)
         self.assertEqual(self.sleep.await_count, 1)
 
     async def test_failed_session_continues(self):
         """某个会话返回 False 时记失败，继续下一个会话。"""
-        create(self.conn, "s1", "", True)
-        create(self.conn, "s2", "", True)
-        self.context.fail_sessions = {"s1"}
+        create(self.conn, "a:GroupMessage:1", "", True)
+        create(self.conn, "b:group:GroupMessage:1", "", True)
+        self.context.fail_sessions = {"a:GroupMessage:1"}
         monitor = self.make_monitor()
         await monitor._dispatch(Notification(NOTIFY_CHANGES, "changes:1", "正文"))
         rows = self.conn.execute(
             "SELECT session, result FROM push_records ORDER BY session"
         ).fetchall()
-        self.assertEqual((rows[0]["session"], rows[0]["result"]), ("s1", "failed"))
-        self.assertEqual((rows[1]["session"], rows[1]["result"]), ("s2", "ok"))
+        self.assertEqual((rows[0]["session"], rows[0]["result"]), ("a:GroupMessage:1", "failed"))
+        self.assertEqual((rows[1]["session"], rows[1]["result"]), ("b:group:GroupMessage:1", "ok"))
 
     async def test_no_enabled_subscription_sends_nothing(self):
         """没有启用订阅时不发送、不写记录、也不等待。"""
-        create(self.conn, "s1", "", False)
+        create(self.conn, "a:GroupMessage:1", "", False)
         monitor = self.make_monitor()
         await monitor._dispatch(Notification(NOTIFY_CHANGES, "changes:1", "正文"))
         self.assertEqual(self.context.sent, [])
@@ -283,7 +287,7 @@ class PushSummaryTest(MonitorTestCase):
     async def test_notify_disabled_skips_query(self):
         """全局通知关闭时只开订阅，不查也不推，返回 True。"""
         monitor = self.make_monitor(notify_enabled=False)
-        self.assertTrue(await monitor.push_summary("s1"))
+        self.assertTrue(await monitor.push_summary("a:GroupMessage:1"))
         self.assertEqual(self.context.sent, [])
         self.assertEqual(self.count("push_records"), 0)
         self.assertIsNone(monitor.snapshot())
@@ -292,7 +296,7 @@ class PushSummaryTest(MonitorTestCase):
         """主动查询失败返回 False，不写推送记录，基线不变。"""
         monitor = self.make_monitor()
         monitor.next_snapshot = None
-        self.assertFalse(await monitor.push_summary("s1"))
+        self.assertFalse(await monitor.push_summary("a:GroupMessage:1"))
         self.assertEqual(self.count("push_records"), 0)
         self.assertIsNone(monitor.snapshot())
 
@@ -300,27 +304,27 @@ class PushSummaryTest(MonitorTestCase):
         """查询成功就发摘要并写 summary 记录，但不替换监控基线。"""
         monitor = self.make_monitor()
         monitor.next_snapshot = _snapshot()
-        self.assertTrue(await monitor.push_summary("s1"))
-        self.assertEqual(self.context.sent[0][0], "s1")
-        self.assertIn("本群", self.context.sent[0][1])
+        self.assertTrue(await monitor.push_summary("a:GroupMessage:1"))
+        self.assertEqual(self.context.sent[0][0], "a:GroupMessage:1")
+        self.assertIn("本会话", self.context.sent[0][1])
         row = self.conn.execute("SELECT notify_type, result FROM push_records").fetchone()
         self.assertEqual((row["notify_type"], row["result"]), (NOTIFY_SUMMARY, "ok"))
         self.assertIsNone(monitor.snapshot())
 
-    async def test_group_session_uses_benqun(self):
-        """群会话的确认消息用“本群”。"""
+    async def test_private_session_uses_full_id(self):
+        """私聊摘要不再使用群聊称呼，发送保留完整会话。"""
         monitor = self.make_monitor()
         monitor.next_snapshot = _snapshot()
-        self.assertTrue(await monitor.push_summary("aiocqhttp:GroupMessage:1"))
-        self.assertIn("本群", self.context.sent[0][1])
-        self.assertNotIn("本会话", self.context.sent[0][1])
+        self.assertTrue(await monitor.push_summary("work:tenant:FriendMessage:user:1"))
+        self.assertIn("本会话", self.context.sent[0][1])
+        self.assertEqual(self.context.sent[0][0], "work:tenant:FriendMessage:user:1")
 
     async def test_send_failure_returns_false(self):
         """摘要发送失败返回 False，并写 failed 记录。"""
         self.context.result = False
         monitor = self.make_monitor()
         monitor.next_snapshot = _snapshot()
-        self.assertFalse(await monitor.push_summary("s1"))
+        self.assertFalse(await monitor.push_summary("a:GroupMessage:1"))
         row = self.conn.execute("SELECT result FROM push_records").fetchone()
         self.assertEqual(row["result"], "failed")
 

@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..entity.constants import PLUGIN_NAME
+from .session_migration import migrate_sessions
 
 # 建表语句：三张表与设计文档的列一一对应，重复执行不会报错
 _SCHEMA = """
@@ -55,7 +56,7 @@ def connect(db_path: Path) -> sqlite3.Connection:
 def init_db(conn: sqlite3.Connection) -> None:
     """建三张表并提交；表已存在时跳过。"""
     conn.executescript(_SCHEMA)
-    conn.commit()
+    migrate_sessions(conn)
 
 
 def utc_now() -> str:

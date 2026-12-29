@@ -90,7 +90,8 @@ function createDevBridge(): PluginBridge {
   const subscriptions: Subscription[] = [
     {
       id: 1,
-      group_id: "123456",
+      session: "napcat:GroupMessage:123456",
+      display_name: "开发预览群",
       note: "旧备注",
       enabled: true,
       created_at: new Date().toISOString(),
@@ -141,10 +142,6 @@ function createDevBridge(): PluginBridge {
       if (endpoint === "subscriptions") {
         return { subscriptions };
       }
-      if (endpoint === "group-name") {
-        const groupId = String(params?.group_id ?? "");
-        return { group_name: groupId === "123456" ? "开发预览群" : `群 ${groupId}` };
-      }
       if (endpoint === "history") {
         const page = Number(params?.page ?? 1);
         const size = Number(params?.size ?? 20);
@@ -166,14 +163,15 @@ function createDevBridge(): PluginBridge {
         return { saved: true, settings };
       }
       if (endpoint === "subscriptions") {
-        const groupId = String(payload.group_id ?? "");
-        if (subscriptions.some((item) => item.group_id === groupId)) {
-          throw new Error("该群号已存在");
+        const session = String(payload.session ?? "");
+        if (subscriptions.some((item) => item.session === session)) {
+          throw new Error("该会话 ID 已存在");
         }
         const now = new Date().toISOString();
         subscriptions.push({
           id: nextId++,
-          group_id: groupId,
+          session,
+          display_name: session,
           note: String(payload.note ?? ""),
           enabled: Boolean(payload.enabled ?? true),
           created_at: now,
@@ -187,7 +185,15 @@ function createDevBridge(): PluginBridge {
         if (!target) {
           throw new Error("订阅不存在");
         }
-        target.group_id = String(payload.group_id ?? target.group_id);
+        const nextSession = String(payload.session ?? target.session);
+        // 改址不能覆盖已有订阅。
+        if (subscriptions.some((item) => item.id !== target.id && item.session === nextSession)) {
+          throw new Error("该会话 ID 已存在");
+        }
+        if (nextSession !== target.session) {
+          target.display_name = nextSession;
+        }
+        target.session = nextSession;
         target.note = String(payload.note ?? target.note);
         target.enabled = Boolean(payload.enabled ?? target.enabled);
         target.updated_at = new Date().toISOString();
